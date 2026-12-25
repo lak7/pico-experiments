@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pico Touch Piano</title>
+<style>
+  :root { --bg:#0b1512; --ink:#e9f3ec; --dim:#8fa69a; --line:#20332b; --gold:#e5b64c; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; background:var(--bg); color:var(--ink);
+         font:16px/1.5 ui-rounded,"SF Pro Rounded",system-ui,sans-serif;
+         display:grid; grid-template-columns:minmax(260px,360px) minmax(0,1fr); }
+  aside { padding:40px 32px; display:flex; flex-direction:column; gap:24px; border-right:1px solid var(--line); }
+  h1 { margin:0; font-size:34px; line-height:1.1; letter-spacing:-.02em; text-wrap:balance; }
+  p { margin:0; color:var(--dim); }
+  p b { color:var(--ink); font-weight:600; }
+  #status { display:flex; align-items:center; gap:10px; color:var(--ink); }
+  #status i { width:10px; height:10px; border-radius:50%; background:#d9694f; }
+  #status.on i { background:#58d38c; }
+  button { font:inherit; color:inherit; cursor:pointer; border-radius:10px; }
+  button:focus-visible { outline:2px solid var(--gold); outline-offset:3px; }
+  #start { background:var(--gold); color:#1d1503; border:0; padding:14px 20px; font-weight:700; font-size:18px; }
+  #start.done { background:none; color:var(--dim); border:1px solid var(--line); cursor:default; }
+  #voices { display:flex; gap:8px; flex-wrap:wrap; }
+  #voices button { background:none; border:1px solid var(--line); padding:8px 14px; }
+  #voices button[aria-pressed=true] { border-color:var(--gold); color:var(--gold); }
+  main { display:grid; place-items:center; padding:24px; }
+  svg { height:min(88vh,820px); width:100%; touch-action:manipulation; }
+  .key { cursor:pointer; }
+  .key .pad { fill:var(--gold); }
+  .key .halo { fill:var(--c); opacity:0; transition:opacity .25s; }
+  .key .bar { fill:var(--c); }
+  .key .track { fill:#14231d; }
+  .key text { fill:var(--ink); font-size:24px; font-weight:700; }
+  .key .num { fill:var(--dim); font-size:13px; font-weight:500; }
+  .key.down .halo { opacity:.5; transition:none; }
+  .key.down .note { fill:var(--c); }
+  @media (max-width:760px) { body { grid-template-columns:1fr; } aside { border-right:0; padding:24px; } }
+</style>
+</head>
+<body>
+<aside>
+  <h1>Pico Touch Piano</h1>
+  <div id="status" role="status"><i></i><span>Looking for the Pico</span></div>
+  <button id="start">Turn sound on</button>
+  <p>Hold the board with <b>USB at the top</b> and touch the gold pins along its edges with a fingertip. Touch several for a chord.</p>
+  <div id="voices" aria-label="Sound"></div>
+  <p>The white <b>BOOTSEL</b> button on the board switches sound. Keys <b>1 to 8</b> and the mouse play too.</p>
+</aside>
+<main><svg id="board" viewBox="0 0 640 700" role="img" aria-label="The Pico, with its eight touch keys"></svg></main>
+<script>
+const NOTES = [["C4",261.63],["D4",293.66],["E4",329.63],["G4",392],["A4",440],["C5",523.25],["D5",587.33],["E5",659.26]];
+const COLORS = ["#ff7a59","#ffab4a","#f6d84c","#8fdc5f","#4fd6a4","#4cc3ef","#7f9cff","#d58bff"];
+// Physical pins (1-40) under each key, matching KEYS in board/piano.py
+const PADS = [[1,2],[4,5,6,7],[9,10,11,12],[14,15,16,17],[19,20],[21,22],[24,25,26,27],[31,32,34]];
+
+/* ---------- board drawing ---------- */
+const svg = document.getElementById("board"), NS = "http://www.w3.org/2000/svg";
+const add = (parent, tag, attrs, text) => {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text) e.textContent = text;
+  parent.append(e); return e;
+};
+const X = 194, Y = 50, W = 252, H = 612, PITCH = 30.5, TOP = Y + 16;
+const pinXY = n => n <= 20 ? [X + 12, TOP + (n - 1) * PITCH] : [X + W - 12, TOP + (40 - n) * PITCH];
+add(svg, "rect", {x:X, y:Y, width:W, height:H, rx:12, fill:"#17684a"});
+add(svg, "rect", {x:X+80, y:Y-16, width:92, height:68, rx:5, fill:"#b9c2c0"});
+add(svg, "text", {x:X+126, y:Y+24, "text-anchor":"middle", fill:"#4b5654", "font-size":15, "font-weight":700}, "USB");
+add(svg, "rect", {x:X+62, y:Y+118, width:44, height:32, rx:4, fill:"#cdd4d2"});
+const bootBtn = add(svg, "circle", {cx:X+84, cy:Y+134, r:10, fill:"#fff"});
+add(svg, "text", {x:X+84, y:Y+168, "text-anchor":"middle", fill:"#bfe0d1", "font-size":12}, "BOOTSEL");
+add(svg, "rect", {x:X+82, y:Y+248, width:88, height:88, rx:4, fill:"#111715"});
+add(svg, "text", {x:X+126, y:Y+297, "text-anchor":"middle", fill:"#9fb0a9", "font-size":14}, "RP2040");
+const led = add(svg, "rect", {x:X+46, y:Y+40, width:12, height:18, rx:2, fill:"#0f3d2b"});
+for (let n = 1; n <= 40; n++) { const [x,y] = pinXY(n); add(svg, "circle", {cx:x, cy:y, r:8, fill:"#7d6a35"}); }
+
+const keys = PADS.map((pads, i) => {
+  const left = pads[0] <= 20, pts = pads.map(pinXY), ys = pts.map(p => p[1]);
+  const y0 = Math.min(...ys) - 13, h = Math.max(...ys) - Math.min(...ys) + 26, mid = y0 + h / 2;
+  const g = add(svg, "g", {class:"key", style:`--c:${COLORS[i]}`});
+  add(g, "rect", {class:"halo", x:left ? X-22 : X+W-32, y:y0-4, width:54, height:h+8, rx:16});
+  pts.forEach(([x,y]) => add(g, "circle", {class:"pad", cx:x, cy:y, r:9}));
+  add(g, "rect", {class:"track", x:left ? 78 : 458, y:mid-6, width:104, height:12, rx:6});
+  const bar = add(g, "rect", {class:"bar", x:left ? 182 : 458, y:mid-6, width:0, height:12, rx:6});
+  const tx = left ? 66 : 574, anchor = left ? "end" : "start";
+  add(g, "text", {class:"note", x:tx, y:mid+5, "text-anchor":anchor}, NOTES[i][0]);
+  add(g, "text", {class:"num", x:tx, y:mid+23, "text-anchor":anchor}, "key " + (i + 1));
+  g.addEventListener("pointerdown", () => press(i));
+  for (const ev of ["pointerup","pointerleave"]) g.addEventListener(ev, () => release(i));
+  return {g, bar, left, peak:12};
+});
+function setLevel(i, v) {
+  const k = keys[i]; k.peak = Math.max(k.peak, v);
+  const w = 104 * Math.min(1, v / k.peak);
+  k.bar.setAttribute("width", w);
+  if (k.left) k.bar.setAttribute("x", 182 - w);
+}
+
+/* ---------- sound ---------- */
+let ctx, out;
+const VOICES = [
+  {name:"Bell",  parts:[["sine",1,1],["sine",2.76,.35],["sine",5.4,.12]], attack:.004, decay:1.6, sustain:0,   release:.9, cutoff:9000},
+  {name:"Synth", parts:[["sawtooth",1,.4],["sawtooth",1.006,.4],["square",.5,.2]], attack:.02, decay:.3, sustain:.6, release:.35, cutoff:1700},
+  {name:"Organ", parts:[["sine",.5,.5],["sine",1,.8],["sine",2,.45],["sine",3,.25]], attack:.012, decay:.1, sustain:.8, release:.12, cutoff:6000},
+];
+let voice = 0;
+const voicesEl = document.getElementById("voices");
+VOICES.forEach((v, i) => { const b = document.createElement("button"); b.textContent = v.name; b.onclick = () => setVoice(i); voicesEl.append(b); });
+function setVoice(i) { voice = i % VOICES.length; [...voicesEl.children].forEach((b, j) => b.setAttribute("aria-pressed", j === voice)); }
+setVoice(0);
+
+const startBtn = document.getElementById("start");
+function startAudio() {
+  if (!ctx) {
+    ctx = new AudioContext({latencyHint:"interactive"});
+    out = ctx.createDynamicsCompressor();
+    const echo = ctx.createDelay(1), fb = ctx.createGain(), wet = ctx.createGain();
+    echo.delayTime.value = .27; fb.gain.value = .3; wet.gain.value = .22;
+    out.connect(ctx.destination); out.connect(echo); echo.connect(fb); fb.connect(echo); echo.connect(wet); wet.connect(ctx.destination);
+  }
+  ctx.resume();
+  startBtn.textContent = "Sound is on"; startBtn.classList.add("done");
+}
+startBtn.onclick = startAudio;
+
+const playing = {};
+function press(i) {
+  if (playing[i]) return;
+  keys[i].g.classList.add("down"); led.setAttribute("fill", "#7dff9b");
+  playing[i] = {stop() {}};
+  if (!ctx || ctx.state !== "running") return;
+  const v = VOICES[voice], t = ctx.currentTime, amp = ctx.createGain(), lp = ctx.createBiquadFilter();
+  lp.type = "lowpass"; lp.frequency.value = v.cutoff;
+  amp.gain.setValueAtTime(0.0001, t);
+  amp.gain.exponentialRampToValueAtTime(.28, t + v.attack);
+  amp.gain.setTargetAtTime(.28 * v.sustain, t + v.attack, v.decay / 3);
+  const oscs = v.parts.map(([type, ratio, vol]) => {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = type; o.frequency.value = NOTES[i][1] * ratio; g.gain.value = vol;
+    o.connect(g).connect(lp); o.start(t); return o;
+  });
+  lp.connect(amp).connect(out);
+  playing[i].stop = () => {
+    const e = ctx.currentTime;
+    amp.gain.cancelAndHoldAtTime ? amp.gain.cancelAndHoldAtTime(e) : amp.gain.cancelScheduledValues(e);
+    amp.gain.setTargetAtTime(0, e, v.release / 3);
+    oscs.forEach(o => o.stop(e + v.release * 2));
+  };
+}
+function release(i) {
+  if (!playing[i]) return;
+  playing[i].stop(); delete playing[i];
+  keys[i].g.classList.remove("down");
+  if (!Object.keys(playing).length) led.setAttribute("fill", "#0f3d2b");
+}
+addEventListener("keydown", e => { if (!e.repeat && !e.metaKey && !e.ctrlKey && e.key >= "1" && e.key <= "8") { startAudio(); press(e.key - 1); } });
+addEventListener("keyup", e => { if (e.key >= "1" && e.key <= "8") release(e.key - 1); });
+
+/* ---------- touches from the Pico ---------- */
+const statusEl = document.getElementById("status");
+function setStatus(on, text) { statusEl.classList.toggle("on", on); statusEl.lastElementChild.textContent = text; if (!on) NOTES.forEach((_, i) => { release(i); setLevel(i, 0); }); }
+const events = new EventSource("/events");
+events.onerror = () => setStatus(false, "Not running. Start play.py again");
+events.onmessage = ({data}) => {
+  const kind = data[0], rest = data.slice(1);
+  if (kind === "D") press(+rest);
+  else if (kind === "U") release(+rest);
+  else if (kind === "L") rest.split(",").forEach((v, i) => setLevel(i, +v));
+  else if (kind === "B") { setVoice(voice + 1); bootBtn.setAttribute("fill", "#e5b64c"); setTimeout(() => bootBtn.setAttribute("fill", "#fff"), 200); }
+  else if (kind === "C") rest === "1" ? setStatus(true, "Pico connected") : setStatus(false, "Pico not found. Plug it in");
+};
+</script>
+</body>
+</html>
