@@ -1,0 +1,1759 @@
+diff --git a/opl/CMakeLists.txt b/opl/CMakeLists.txt
+index f89ca2c..0563540 100644
+--- a/opl/CMakeLists.txt
++++ b/opl/CMakeLists.txt
+@@ -13,7 +13,7 @@ if (PICO_SDK)
+             EMU8950_NO_RATECONV
+     )
+     target_include_directories(opl INTERFACE ${CMAKE_CURRENT_LIST_DIR})
+-    target_link_libraries(opl INTERFACE pico_audio_i2s hardware_gpio)
++    target_link_libraries(opl INTERFACE hardware_gpio)
+     if (PICO_ON_DEVICE)
+         target_sources(opl INTERFACE
+                 ${CMAKE_CURRENT_LIST_DIR}/slot_render_pico.S
+diff --git a/opl/opl_pico.c b/opl/opl_pico.c
+index eb3ee0e..69fafcf 100644
+--- a/opl/opl_pico.c
++++ b/opl/opl_pico.c
+@@ -25,7 +25,11 @@
+ #include <assert.h>
+ 
+ #include "pico/mutex.h"
++#if USB_STREAM
++#include "pico/audio.h"
++#else
+ #include "pico/audio_i2s.h"
++#endif
+ #include "pico/util/pheap.h"
+ #include "hardware/gpio.h"
+ #include "i_picosound.h"
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index a752924..0c61a9d 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -470,8 +470,19 @@ if (TARGET chocolate-doom)
+ endif()
+ 
+ function(add_doom_tiny SUFFIX RENDER_LIB)
++    if (SUFFIX STREQUAL "_stream")
++        # picture, sound and keys go over USB to a browser page, and the pins are touch keys
++        set(VARIANT_DEFS USB_STREAM=1 NO_USE_ENDDOOM=1 NO_USE_UART=1 PICO_PANIC_FUNCTION=doom_panic
++                PICO_CORE1_STACK_SIZE=0x1000)
++        set(VARIANT_LIBS pico_audio_headers hardware_pio hardware_exception hardware_watchdog)
++    else()
++        set(VARIANT_LIBS pico_scanvideo_dpi pico_audio_i2s)
++        set(VARIANT_DEFS USE_PICO_NET=1 PICO_CORE1_STACK_SIZE=0x4f8
++                # for vgaboard
++                PICO_DEFAULT_I2C=1 PICO_DEFAULT_I2C_SDA_PIN=18 PICO_DEFAULT_I2C_SCL_PIN=19)
++    endif()
+     add_executable(doom_tiny${SUFFIX})
+-    target_link_libraries(doom_tiny${SUFFIX} PRIVATE game)
++    target_link_libraries(doom_tiny${SUFFIX} PRIVATE game ${VARIANT_LIBS})
+ 
+     target_sources(doom_tiny${SUFFIX} PRIVATE
+             tiny_huff.c
+@@ -510,11 +521,7 @@ function(add_doom_tiny SUFFIX RENDER_LIB)
+         USE_DIRECT_MIDI_LUMP=1
+ 
+         NO_USE_NET=1 # standard networking
+-        USE_PICO_NET=1
+-        # for vgaboard
+-        PICO_DEFAULT_I2C=1
+-        PICO_DEFAULT_I2C_SDA_PIN=18
+-        PICO_DEFAULT_I2C_SCL_PIN=19
++        ${VARIANT_DEFS}
+ 
+         #NO_USE_LOAD=1
+         #NO_USE_SAVE=1
+@@ -566,8 +573,6 @@ function(add_doom_tiny SUFFIX RENDER_LIB)
+         PICO_DEBUG_MALLOC=1
+         EMU8950_NO_RATECONV=1
+ 
+-        PICO_CORE1_STACK_SIZE=0x4f8
+-
+         NO_IERROR=1
+     )
+     if (PICO_ON_DEVICE)
+@@ -646,6 +651,10 @@ if (PICO_SDK)
+             TINY_WAD_ADDR=0x10048000
+             )
+     if (PICO_ON_DEVICE)
++        add_doom_tiny(_stream render_newhope)
++        target_link_libraries(doom_tiny_stream PRIVATE tiny_settings)
++        target_compile_definitions(doom_tiny_stream PRIVATE TINY_WAD_ADDR=0x10040000)
++        pico_enable_stdio_uart(doom_tiny_stream 0)
+         suppress_tinyusb_warnings()
+         add_doom_tiny(_usb render_newhope)
+         target_link_libraries(doom_tiny_usb PRIVATE tiny_settings pico_cd)
+diff --git a/src/d_loop.c b/src/d_loop.c
+index ca685db..de7f26e 100644
+--- a/src/d_loop.c
++++ b/src/d_loop.c
+@@ -702,11 +702,13 @@ void TryRunTics(void) {
+                 local_playeringame[j] = set->cmds[j].ingame;
+                 lplayer_count += local_playeringame[j];
+             }
++#if USE_PICO_NET
+             if (net_client_connected && lplayer_count < 2) {
+                 net_client_connected = false;
+                 piconet_stop();
+             }
+ #endif
++#endif
+ 
+ //#define DUMP_TICS PICO_BUILD
+ #if DUMP_TICS
+diff --git a/src/doom/d_main.c b/src/doom/d_main.c
+index 01cb20e..3e8969c 100644
+--- a/src/doom/d_main.c
++++ b/src/doom/d_main.c
+@@ -21,6 +21,7 @@
+ //
+ 
+ 
++#include <limits.h>
+ #include <ctype.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -183,6 +184,10 @@ void R_ExecuteSetViewSize (void);
+ 
+ boolean D_Display (void)
+ {
++#if USB_STREAM
++    // The game starts out claiming to be in a level. Until the first tic has run there isn't one to draw.
++    if (gamestate == GS_LEVEL && !gametic) return false;
++#endif
+ #if PICO_DOOM
+     pd_begin_frame();
+ #endif
+@@ -651,6 +656,11 @@ void D_DoAdvanceDemo (void)
+     else
+       demosequence = (demosequence+1)%6;
+     
++#if USB_STREAM
++    // No recorded demos: they look like the game playing itself. Wait at the title, menu open.
++    demosequence = 0;
++    M_StartControlPanel();
++#endif
+     switch (demosequence)
+     {
+       case 0:
+@@ -658,6 +668,9 @@ void D_DoAdvanceDemo (void)
+ 	    pagetic = TICRATE * 11;
+ 	else
+ 	    pagetic = 170;
++#if USB_STREAM
++	pagetic = INT_MAX;
++#endif
+ 	gamestate = GS_DEMOSCREEN;
+ 	pagename = DEH_String("TITLEPIC");
+ 	if ( gamemode == commercial )
+diff --git a/src/doom/m_menu.c b/src/doom/m_menu.c
+index a61968a..a9e3965 100644
+--- a/src/doom/m_menu.c
++++ b/src/doom/m_menu.c
+@@ -1120,6 +1120,13 @@ void M_NewGame(int choice)
+ #endif
+     if (gamemode == commercial || gameversion_is_chex(gameversion))
+ 	M_SetupNextMenu(&NewDef);
++#if USB_STREAM
++    else if (gamemode == shareware)     // the other episodes only lead to an advert
++    {
++	NewDef.prevMenu = &MainDef;
++	M_Episode(0);
++    }
++#endif
+     else
+ 	M_SetupNextMenu(&EpiDef);
+ }
+@@ -1203,7 +1210,7 @@ void M_DrawOptions(void)
+     V_DrawPatchDirect(OptionsDef.x + 175, OptionsDef.y + LINEHEIGHT * detail,
+ 		      W_CacheLumpName(DEH_String(detailNames[detailLevel]),
+ 			              PU_CACHE));
+-#else
++#elif NET_MENU
+     // "Game" for Network
+     V_DrawPatchDirect(OptionsDef.x + 105, OptionsDef.y + LINEHEIGHT * networkgame,
+                       VPATCH_HANDLE(VPATCH_NAME(M_GAME)));
+diff --git a/src/i_main.c b/src/i_main.c
+index 13fe30a..01766f0 100644
+--- a/src/i_main.c
++++ b/src/i_main.c
+@@ -51,7 +51,70 @@
+ 
+ void D_DoomMain (void);
+ 
+-#if PICO_ON_DEVICE
++#if USB_STREAM
++#include "hardware/exception.h"
++#include "hardware/watchdog.h"
++#include "hardware/structs/systick.h"
++#include "hardware/sync.h"
++#include "pico/bootrom.h"
++
++// A crash or hang restarts the board through the watchdog. What went wrong is kept in the watchdog's
++// scratch registers: 0 = crashes in a row, 1 = kind, 2 = address, 3 = caller.
++// While running, 2 and 3 hold where each core was a moment ago, so a hang can be found.
++uint32_t last_crash[3];
++extern void stream_tick(void);
++
++void __attribute__((used)) __not_in_flash_func(note_tick)(uint32_t *stack) {
++    watchdog_hw->scratch[2 + get_core_num()] = stack[6];
++    if (get_core_num()) stream_tick();
++}
++static void __attribute__((naked)) __not_in_flash_func(systick)(void) {
++    __asm volatile ("mrs r0, msp\n ldr r1, =note_tick\n bx r1\n");
++}
++void start_tick(void) {     // on each core
++    systick_hw->rvr = clock_get_hz(clk_sys) / 1000 - 1;
++    systick_hw->cvr = 0;
++    systick_hw->csr = 7;
++}
++
++static void __attribute__((noreturn)) __not_in_flash_func(note_crash)(uint32_t kind, uint32_t pc, uint32_t lr) {
++    watchdog_hw->scratch[1] = kind;
++    watchdog_hw->scratch[2] = pc;
++    watchdog_hw->scratch[3] = lr;
++    save_and_disable_interrupts();
++    while (true) tight_loop_contents();
++}
++void __attribute__((noreturn)) doom_panic(const char *fmt, ...) {
++    note_crash(2, (uint32_t) __builtin_return_address(0), (uint32_t) fmt);
++}
++// Survives the reset: r4-r7, r0-r3, r12, lr, pc, psr, the stack above, and the time.
++uint32_t __uninitialized_ram(crash_dump)[32];
++void __attribute__((used)) __not_in_flash_func(note_fault)(uint32_t *stack, uint32_t *regs) {
++    for (int i = 0; i < 4; i++) crash_dump[i] = regs[i];
++    for (int i = 0; i < 27; i++) crash_dump[4 + i] = stack + i < (uint32_t *) 0x20042000 ? stack[i] : 0;
++    crash_dump[31] = time_us_32() / 1000;
++    note_crash(1 + 16 * get_core_num(), stack[6], stack[5]);
++}
++void __attribute__((naked)) __not_in_flash_func(isr_hardfault)(void) {
++    __asm volatile ("mrs r0, msp\n push {r4-r7}\n mov r1, sp\n ldr r2, =note_fault\n bx r2\n");
++}
++static void crash_guard(void) {
++    uint32_t crashes = 0;
++    if (watchdog_enable_caused_reboot()) {
++        crashes = watchdog_hw->scratch[0] + 1;
++        for (int i = 0; i < 3; i++) last_crash[i] = watchdog_hw->scratch[1 + i];
++    }
++    watchdog_hw->scratch[0] = crashes;
++    watchdog_hw->scratch[1] = 3;        // unless something says otherwise, it hung
++    watchdog_hw->scratch[2] = watchdog_hw->scratch[3] = 0;
++    if (crashes >= 3) reset_usb_boot(0, 0);     // it won't run: wait to be reflashed
++    watchdog_enable(8000, true);
++}
++void I_StillAlive(void) {
++    watchdog_update();
++    if (time_us_64() > 20000000) watchdog_hw->scratch[0] = 0;
++}
++#elif PICO_ON_DEVICE
+ #include "pico/binary_info.h"
+ bi_decl(bi_3pins_with_names(PICO_AUDIO_I2S_DATA_PIN, "I2S DIN", PICO_AUDIO_I2S_CLOCK_PIN_BASE, "I2S BCK", PICO_AUDIO_I2S_CLOCK_PIN_BASE+1, "I2S LRCK"));
+ #endif
+@@ -63,6 +126,9 @@ int main(int argc, char **argv)
+     myargc = argc;
+     myargv = argv;
+ #endif
++#if USB_STREAM
++    crash_guard();
++#endif
+ #if PICO_ON_DEVICE
+ #if PICO_RP2350
+     uint clkdiv = 3;
+@@ -77,7 +143,14 @@ int main(int argc, char **argv)
+     vreg_set_voltage(VREG_VOLTAGE_1_30);
+     busy_wait_us(1000);
+     // todo pause? is this the cause of the cold start issue?
++#if USB_STREAM
++    // This board's flash chip (Boya BY25Q16) misreads above 125 MHz, and runs at half the CPU clock.
++    set_sys_clock_khz(240000, true);
++    exception_set_exclusive_handler(SYSTICK_EXCEPTION, systick);
++    start_tick();
++#else
+     set_sys_clock_khz(270000, true);
++#endif
+ #if !USE_PICO_NET
+     // debug ?
+ //    gpio_debug_pins_init();
+diff --git a/src/m_controls.c b/src/m_controls.c
+index 176585f..6bcd981 100644
+--- a/src/m_controls.c
++++ b/src/m_controls.c
+@@ -130,7 +130,11 @@ key_type_t key_weapon6 = '6';
+ key_type_t key_weapon7 = '7';
+ key_type_t key_weapon8 = '8';
+ key_type_t key_prevweapon = 0;
++#if USB_STREAM
++key_type_t key_nextweapon = ']';
++#else
+ key_type_t key_nextweapon = 0;
++#endif
+ 
+ // Map control keys:
+ 
+diff --git a/src/pico/CMakeLists.txt b/src/pico/CMakeLists.txt
+index 4c470b0..b8d3a8b 100644
+--- a/src/pico/CMakeLists.txt
++++ b/src/pico/CMakeLists.txt
+@@ -6,6 +6,9 @@ target_sources(common_pico INTERFACE
+         ${CMAKE_CURRENT_LIST_DIR}/piconet.c
+         ${CMAKE_CURRENT_LIST_DIR}/i_timer.c
+         ${CMAKE_CURRENT_LIST_DIR}/i_video.c
++        ${CMAKE_CURRENT_LIST_DIR}/i_video_usb.c
++        ${CMAKE_CURRENT_LIST_DIR}/usbcdc.c
++        ${CMAKE_CURRENT_LIST_DIR}/i_touch.c
+         ${CMAKE_CURRENT_LIST_DIR}/stubs.c
+ 
+         ${CMAKE_CURRENT_LIST_DIR}/i_picosound.c
+@@ -39,7 +42,8 @@ target_compile_definitions(common_pico INTERFACE
+ )
+ 
+ pico_generate_pio_header(common_pico ${CMAKE_CURRENT_LIST_DIR}/video_doom.pio)
+-target_link_libraries(common_pico INTERFACE pico_stdlib pico_multicore pico_scanvideo_dpi)
++pico_generate_pio_header(common_pico ${CMAKE_CURRENT_LIST_DIR}/touch.pio)
++target_link_libraries(common_pico INTERFACE pico_stdlib pico_multicore)
+ 
+ add_library(pico_cd INTERFACE)
+ if (TARGET tinyusb_host)
+diff --git a/src/pico/i_input.c b/src/pico/i_input.c
+index 1ac1e1f..05504e3 100644
+--- a/src/pico/i_input.c
++++ b/src/pico/i_input.c
+@@ -26,6 +26,9 @@
+ #include "doomkeys.h"
+ #include "doomtype.h"
+ #include "d_event.h"
++#if USB_STREAM
++#include "usbstream.h"
++#endif
+ #include "i_input.h"
+ #include "i_system.h"
+ #include "i_video.h"
+@@ -522,6 +525,52 @@ void I_InputInit(void) {
+ #endif
+ }
+ 
++#if USB_STREAM
++#include "i_touch.h"
++#include "i_timer.h"
++#include "doom/doomstat.h"
++extern int messageToPrint;
++
++// With USB at the top, down the left edge: forward, left, right, back, menu.
++// Up the right edge: use (hold it for the next weapon), fire.
++enum { T_FORWARD, T_LEFT, T_RIGHT, T_BACK, T_MENU, T_USE, T_FIRE };
++#define WEAPON_HOLD_MS 600
++
++static void touch_keys(void) {
++    static uint8_t was;
++    static int use_since;                   // 0 once the weapon has been changed
++    static uint8_t sent[TOUCH_KEYS];        // what each key was pressed as, so that is what gets released
++    uint8_t held = touch_held, changed = held ^ was;
++    was = held;
++    for (int k = 0; k < TOUCH_KEYS; k++) {
++        if (!(changed & (1u << k))) continue;
++        if (!(held & (1u << k))) {
++            if (sent[k]) pico_key_up(sent[k], 0, 0);
++            sent[k] = 0;
++            continue;
++        }
++        static const uint8_t in_game[TOUCH_KEYS] = {82, 80, 79, 81, 41, 44, 224};
++        static const uint8_t in_menu[TOUCH_KEYS] = {82, 80, 79, 81, 41, 40, 40};
++        int code = (menuactive ? in_menu : in_game)[k];
++        if (messageToPrint && (k == T_FIRE || k == T_USE)) code = 28;       // y, for "are you sure?"
++        sent[k] = code;
++        if (code) pico_key_down(code, 0, 0);
++        if (k == T_USE) use_since = I_GetTimeMS();
++    }
++    if (sent[T_USE] != 44) use_since = 0;
++    else if (use_since && I_GetTimeMS() - use_since > WEAPON_HOLD_MS) {
++        pico_key_down(48 /* ] */, 0, 0);
++        pico_key_up(48, 0, 0);
++        use_since = 0;
++    }
++    // Always run: walking with a held pin feels slow.
++    static bool running;
++    bool run = held & (1u << T_FORWARD | 1u << T_BACK);
++    if (run != running) (run ? pico_key_down : pico_key_up)(SDL_SCANCODE_LSHIFT, 0, 0);
++    running = run;
++}
++#endif
++
+ void I_GetEvent() {
+ #if USB_SUPPORT
+     tuh_task();
+@@ -530,6 +579,19 @@ void I_GetEvent() {
+ }
+ 
+ void I_GetEventTimeout(int key_timeout) {
++#if USB_STREAM
++    extern void I_StillAlive(void);
++    I_StillAlive();
++    int k;
++    while ((k = stream_next_key()) >= 0) {
++        static bool shift;
++        int scancode = k & 0xff;
++        bool down = k & 0x100;
++        if (scancode == SDL_SCANCODE_LSHIFT || scancode == SDL_SCANCODE_RSHIFT) shift = down;
++        (down ? pico_key_down : pico_key_up)(scancode, 0, shift ? WITH_SHIFT : 0);
++    }
++    touch_keys();
++#endif
+ #if PICO_ON_DEVICE && !NO_USE_UART
+     if (uart_is_readable(uart_default)) {
+         char c = uart_getc(uart_default);
+diff --git a/src/pico/i_picosound.c b/src/pico/i_picosound.c
+index 5b00701..cff93e3 100644
+--- a/src/pico/i_picosound.c
++++ b/src/pico/i_picosound.c
+@@ -32,7 +32,15 @@
+ 
+ #include "doomtype.h"
+ #include "i_picosound.h"
++#if USB_STREAM
++#include "pico/audio.h"
++#include "pico/mutex.h"
++#include "usbstream.h"
++#define take_audio_buffer usb_take_buffer    // the SDK has functions of these names too
++#define give_audio_buffer usb_give_buffer
++#else
+ #include "pico/audio_i2s.h"
++#endif
+ #include "pico/binary_info.h"
+ #include "hardware/gpio.h"
+ 
+@@ -65,6 +73,42 @@ struct channel_s
+     int8_t decompressed[ADPCM_SAMPLES_PER_BLOCK_SIZE];
+ };
+ 
++#if USB_STREAM
++// Sound leaves as packets for the page: 512 stereo samples at half rate, 4-bit ADPCM. One buffer is
++// mixed whenever the clock says it's due, by whichever core gets there first.
++#define MIX_SAMPLES 1024
++#define MIX_US 20597                // how long that lasts
++static int16_t __aligned(4) mix_bytes[MIX_SAMPLES * 2];
++static mem_buffer_t mix_mem = {.size = sizeof(mix_bytes), .bytes = (uint8_t *) mix_bytes};
++static audio_buffer_t mix_buffer = {.buffer = &mix_mem, .max_sample_count = MIX_SAMPLES};
++auto_init_mutex(mix_mutex);
++audio_packet_t audio_packets[AUDIO_PACKETS];
++volatile uint8_t audio_packets_in, audio_packets_out;
++
++static audio_buffer_t *take_audio_buffer(void *pool, bool block) {
++    static uint32_t due;
++    if (!mutex_try_enter(&mix_mutex, NULL)) return NULL;
++    uint32_t now = time_us_32();
++    if ((int32_t) (now - due) < 0) {
++        mutex_exit(&mix_mutex);
++        return NULL;
++    }
++    due += MIX_US;
++    if ((int32_t) (now - due) > 5 * MIX_US) due = now;
++    return &mix_buffer;
++}
++static void encode_packet(audio_packet_t *out);
++static void give_audio_buffer(void *pool, audio_buffer_t *buffer) {
++    uint8_t in = audio_packets_in;
++    if ((uint8_t) (in - audio_packets_out) < AUDIO_PACKETS) {
++        encode_packet(&audio_packets[in % AUDIO_PACKETS]);
++        __dmb();
++        audio_packets_in = in + 1;
++    }
++    mutex_exit(&mix_mutex);
++}
++static void *const producer_pool = NULL;
++#else
+ static struct audio_buffer_pool *producer_pool;
+ 
+ static struct audio_format audio_format = {
+@@ -77,6 +121,7 @@ static struct audio_buffer_format producer_format = {
+         .format = &audio_format,
+         .sample_stride = 4
+ };
++#endif
+ 
+ // ====== FROM ADPCM-LIB =====
+ #define CLIP(data, min, max) \
+@@ -106,6 +151,38 @@ static const int index_table[] = {
+ };
+ // =============================
+ 
++#if USB_STREAM
++static void encode_packet(audio_packet_t *out) {
++    static struct { int value, index; } ch[2];
++    const int16_t *s = mix_bytes;
++    uint8_t *d = out->data;
++    for (int c = 0; c < 2; c++) {
++        out->start[c].value = ch[c].value;
++        out->start[c].index = ch[c].index;
++    }
++    for (int i = 0; i < MIX_SAMPLES / 2; i++, s += 4) {     // one byte: left in the low half, right in the high
++        uint both = 0;
++        for (int c = 0; c < 2; c++) {
++            int value = ch[c].value, index = ch[c].index, step = step_table[index];
++            int diff = ((s[c] + s[c + 2]) >> 1) - value, delta = step >> 3;
++            uint code = 0;
++            if (diff < 0) { code = 8; diff = -diff; }
++            if (diff >= step) { code |= 4; diff -= step; delta += step; }
++            if (diff >= step >> 1) { code |= 2; diff -= step >> 1; delta += step >> 1; }
++            if (diff >= step >> 2) { code |= 1; delta += step >> 2; }
++            value += code & 8 ? -delta : delta;
++            index += index_table[code & 7];
++            CLIP(value, -32768, 32767)
++            CLIP(index, 0, 88)
++            ch[c].value = value;
++            ch[c].index = index;
++            both |= code << (4 * c);
++        }
++        *d++ = both;
++    }
++}
++#endif
++
+ static void (*music_generator)(audio_buffer_t *buffer);
+ 
+ static boolean sound_initialized = false;
+@@ -420,6 +497,7 @@ static boolean I_Pico_InitSound(boolean _use_sfx_prefix)
+     int i;
+     use_sfx_prefix = _use_sfx_prefix;
+ 
++#if !USB_STREAM
+     // todo this will likely need adjustment - maybe with IRQs/double buffer & pull from audio we can make it quite small
+     producer_pool = audio_new_producer_pool(&producer_format, 2, 1024); // todo correct size
+ 
+@@ -446,6 +524,7 @@ static boolean I_Pico_InitSound(boolean _use_sfx_prefix)
+     bool ok = audio_i2s_connect_extra(producer_pool, false, 0, 0, NULL);
+     assert(ok);
+     audio_i2s_set_enabled(true);
++#endif
+ 
+     sound_initialized = true;
+     return true;
+diff --git a/src/pico/i_system.c b/src/pico/i_system.c
+index cd05c64..77ebae6 100644
+--- a/src/pico/i_system.c
++++ b/src/pico/i_system.c
+@@ -466,6 +466,10 @@ void handle_exit_key_down(int scancode, bool shift, uint8_t *kb_buffer, int kb_l
+ uint8_t *exit_screen_kb_buffer_80;
+ void __attribute((noreturn)) I_Quit (void)
+ {
++#if USB_STREAM
++    restart();
++    while (true) tight_loop_contents();
++#else
+     extern void D_Endoom();
+ #if USE_PICO_NET
+     piconet_stop();
+@@ -493,6 +497,7 @@ void __attribute((noreturn)) I_Quit (void)
+ #endif
+         I_UpdateSound();
+     }
++#endif
+ }
+ 
+ 
+diff --git a/src/pico/i_touch.c b/src/pico/i_touch.c
+new file mode 100644
+index 0000000..d39b255
+--- /dev/null
++++ b/src/pico/i_touch.c
+@@ -0,0 +1,113 @@
++// The bare pins along the board's edges as eight touch keys. Same method and pin groups as pico-touch-piano.
++#if USB_STREAM
++#include "pico.h"
++#include "hardware/pio.h"
++#include "hardware/gpio.h"
++#include "hardware/clocks.h"
++#include "i_touch.h"
++#include "touch.pio.h"
++
++#define REPS 32
++#define BUDGET 8000
++#define PRESS (4 * REPS)            // extra counts, added up over a key's pins, that mean "touched"
++#define RELEASE (2 * REPS)
++#define STUCK_SCANS 2900            // recalibrate a key held for this many scans (about 17 s)
++#define SETTLE_SCANS 24
++
++// With USB at the top: keys 0-4 go down the left edge, 5 and 6 go up the right edge. Key 7 is spare.
++// GP22 and GP26-28 stay unused: they sit around RUN and 3V3_EN, and a finger there restarts the Pico.
++static const uint8_t pins[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
++static const uint8_t key_of[] = {0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5, 6, 6, 6, 6};
++#define NPINS count_of(pins)
++#define LANES 4                     // readings at once, always on pins far apart
++#define PER_LANE 6
++
++static uint16_t raw[NPINS];
++static int32_t base[NPINS];         // resting value, 1/256ths
++static uint8_t step;
++static volatile bool scanned;
++static uint16_t scans, since[TOUCH_KEYS];
++volatile uint8_t touch_held;
++int16_t touch_level[TOUCH_KEYS];
++
++static void __not_in_flash_func(start)(void) {
++    for (uint sm = 0; sm < LANES; sm++) {
++        uint i = sm * PER_LANE + step;
++        if (i >= NPINS) continue;
++        uint p = pins[i];
++        pio0->sm[sm].execctrl = (pio0->sm[sm].execctrl & ~PIO_SM0_EXECCTRL_JMP_PIN_BITS) | p << PIO_SM0_EXECCTRL_JMP_PIN_LSB;
++        pio0->sm[sm].pinctrl = (pio0->sm[sm].pinctrl & ~PIO_SM0_PINCTRL_SET_BASE_BITS) | p << PIO_SM0_PINCTRL_SET_BASE_LSB;
++        pio0->txf[sm] = REPS - 1;
++        pio0->txf[sm] = BUDGET;
++    }
++}
++
++void __not_in_flash_func(touch_tick)(void) {
++    for (uint sm = 0; sm < LANES; sm++) {
++        uint i = sm * PER_LANE + step;
++        if (i >= NPINS) continue;
++        if (pio0->fstat & (1u << (PIO_FSTAT_RXEMPTY_LSB + sm))) return;     // not ready yet
++    }
++    for (uint sm = 0; sm < LANES; sm++) {
++        uint i = sm * PER_LANE + step;
++        if (i >= NPINS) continue;
++        uint32_t left = pio0->rxf[sm];
++        raw[i] = left <= BUDGET ? BUDGET - left : BUDGET;
++    }
++    if (++step == PER_LANE) { step = 0; scanned = true; }
++    start();
++}
++
++bool touch_update(void) {
++    if (!scanned) return false;
++    scanned = false;
++    if (scans < SETTLE_SCANS) {     // first find out what untouched looks like
++        scans++;
++        for (uint i = 0; i < NPINS; i++) base[i] = scans == 1 ? raw[i] << 8 : base[i] + ((raw[i] << 8) - base[i]) / 4;
++        return true;
++    }
++    int total[TOUCH_KEYS] = {0};
++    for (uint i = 0; i < NPINS; i++) {
++        int32_t d = (raw[i] << 8) - base[i];
++        uint k = key_of[i];
++        if (d > 0) total[k] += d >> 8;
++        if (!(touch_held & (1u << k))) base[i] += d > 0 ? d >> 8 : d / 10;   // slow drift up, quick drop
++    }
++    for (uint k = 0; k < TOUCH_KEYS; k++) touch_level[k] += (total[k] - touch_level[k]) / 2;
++    for (uint k = 0; k < TOUCH_KEYS; k++) {
++        int l = touch_level[k], near = 0;
++        if (k != 0 && k != 5) near = touch_level[k - 1];
++        if (k != 4 && k != 7 && touch_level[k + 1] > near) near = touch_level[k + 1];
++        if (touch_held & (1u << k)) {
++            bool stuck = ++since[k] > STUCK_SCANS;
++            if (stuck) {
++                for (uint i = 0; i < NPINS; i++) if (key_of[i] == k) base[i] = raw[i] << 8;
++                touch_level[k] = 0;
++            }
++            if (stuck || l < RELEASE || l * 20 < near * 7) touch_held &= ~(1u << k);
++        } else if (l >= PRESS && l * 5 >= near * 3) {
++            touch_held |= 1u << k;
++            since[k] = 0;
++        }
++    }
++    return true;
++}
++
++void touch_init(void) {
++    uint offset = pio_add_program(pio0, &touch_program);
++    for (uint i = 0; i < NPINS; i++) {
++        gpio_pull_down(pins[i]);
++        gpio_set_input_enabled(pins[i], true);
++        gpio_set_function(pins[i], GPIO_FUNC_PIO0);
++    }
++    for (uint sm = 0; sm < LANES; sm++) {
++        pio_sm_config c = touch_program_get_default_config(offset);
++        sm_config_set_set_pins(&c, pins[sm * PER_LANE], 1);
++        sm_config_set_jmp_pin(&c, pins[sm * PER_LANE]);
++        sm_config_set_clkdiv_int_frac(&c, (clock_get_hz(clk_sys) + 62500000) / 125000000, 0);
++        pio_sm_init(pio0, sm, offset, &c);
++        pio_sm_set_enabled(pio0, sm, true);
++    }
++    start();
++}
++#endif
+diff --git a/src/pico/i_touch.h b/src/pico/i_touch.h
+new file mode 100644
+index 0000000..54fdbb6
+--- /dev/null
++++ b/src/pico/i_touch.h
+@@ -0,0 +1,9 @@
++#pragma once
++#include <stdint.h>
++#include <stdbool.h>
++#define TOUCH_KEYS 8
++void touch_init(void);
++void touch_tick(void);              // every millisecond, from an interrupt; collects and starts readings
++bool touch_update(void);            // after touch_tick, on the same core; true once per full scan
++extern volatile uint8_t touch_held;            // one bit per key
++extern int16_t touch_level[TOUCH_KEYS];        // in 1/32 counts
+diff --git a/src/pico/i_video.c b/src/pico/i_video.c
+index 15bb9d7..54ef8c4 100644
+--- a/src/pico/i_video.c
++++ b/src/pico/i_video.c
+@@ -17,7 +17,7 @@
+ //	DOOM graphics stuff for Pico.
+ //
+ 
+-#if PICODOOM_RENDER_NEWHOPE
++#if PICODOOM_RENDER_NEWHOPE && !USB_STREAM
+ #include <stdio.h>
+ #include <string.h>
+ #include <limits.h>
+diff --git a/src/pico/i_video_usb.c b/src/pico/i_video_usb.c
+new file mode 100644
+index 0000000..f654718
+--- /dev/null
++++ b/src/pico/i_video_usb.c
+@@ -0,0 +1,558 @@
++//
++// Copyright(C) 1993-1996 Id Software, Inc.
++// Copyright(C) 2005-2014 Simon Howard
++// Copyright(C) 2021-2022 Graham Sanderson
++//
++// This program is free software; you can redistribute it and/or
++// modify it under the terms of the GNU General Public License
++// as published by the Free Software Foundation; either version 2
++// of the License, or (at your option) any later version.
++//
++// DESCRIPTION:
++//	Picture over USB instead of VGA. Takes the place of i_video.c when USB_STREAM is set.
++//
++//  The game hands over a finished frame with render_frame_ready and may draw the next one once
++//  display_frame_freed is given back, exactly as with VGA. Here "displaying" a frame means sending
++//  its 200 rows once. That happens in a low priority interrupt on core 1 (refill), which the USB
++//  interrupt triggers whenever there is room in the send buffer.
++
++#if USB_STREAM
++#include <stdio.h>
++#include <string.h>
++#include "pico.h"
++#include "config.h"
++#include <doom/r_data.h>
++#include "doomtype.h"
++#include "i_input.h"
++#include "i_system.h"
++#include "i_video.h"
++#include "tables.h"
++#include "v_video.h"
++#include "w_wad.h"
++#include "z_zone.h"
++#include "picodoom.h"
++#include "pico/multicore.h"
++#include "pico/sem.h"
++#include "pico/bootrom.h"
++#include "hardware/irq.h"
++#include "hardware/exception.h"
++#include "hardware/structs/systick.h"
++#include "hardware/clocks.h"
++#include "hardware/watchdog.h"
++#include "usbcdc.h"
++#include "usbstream.h"
++#include "usbpack.h"
++#include "i_touch.h"
++
++volatile uint8_t interp_in_use;
++boolean screenvisible = true;
++boolean screensaver_mode = false;
++isb_int8_t usegamma = 0;
++unsigned int joywait = 0;
++pixel_t *I_VideoBuffer;
++uint8_t *text_screen_data;
++static boolean initialized = false;
++
++uint8_t __aligned(4) frame_buffer[2][SCREENWIDTH * MAIN_VIEWHEIGHT];
++semaphore_t render_frame_ready, display_frame_freed;
++static semaphore_t core1_launch;
++
++uint8_t display_frame_index, display_overlay_index, display_video_type;
++uint8_t next_video_type, next_frame_index, next_overlay_index;
++uint8_t *wipe_yoffsets;         // position of start of y in each column
++int16_t *wipe_yoffsets_raw;
++uint32_t *wipe_linelookup;      // address of each line of the old picture
++volatile uint8_t wipe_min;
++
++static const uint8_t *shared_pal8[NUM_SHARED_PALETTES];
++static volatile int8_t palette_num;     // set by the game
++static int8_t sent_palette = -1, sent_gamma;
++static uint8_t frames_to_palette;       // send it again now and then, for pages that join late
++static volatile bool playing, resend, want_info;
++static uint32_t frame_number;
++static int row = -1;                    // next row to send, -1 between frames
++static uint8_t __aligned(4) row_buf[2][SCREENWIDTH];    // this row and the one before, exactly as sent
++static uint8_t __aligned(4) packed[PACK_MAX];
++
++// ---------------------------------------------------------------- from the page
++static volatile uint16_t keys[16];
++static volatile uint8_t keys_in, keys_out;
++
++void usbcdc_rx(uint8_t c) {
++    static uint8_t prefix;
++    if (prefix) {
++        if ((uint8_t) (keys_in - keys_out) < count_of(keys)) {
++            keys[keys_in % count_of(keys)] = c | (prefix == 'D' ? 0x100 : 0);
++            keys_in++;
++        }
++        prefix = 0;
++        return;
++    }
++    switch (c) {
++        case 'D':
++        case 'U': prefix = c; break;
++        case 'p': playing = resend = want_info = true; break;
++        case 's': playing = false; break;
++        case 'R': reset_usb_boot(0, 0);
++    }
++}
++int stream_next_key(void) {
++    if (keys_in == keys_out) return -1;
++    int k = keys[keys_out % count_of(keys)];
++    keys_out++;
++    return k;
++}
++
++// ---------------------------------------------------------------- to the page
++#pragma GCC push_options
++#pragma GCC optimize("O3")
++
++static void __not_in_flash_func(put)(const void *data, uint n) {
++    uint32_t at = usbcdc_head & (USBCDC_RING_SIZE - 1), first = MIN(n, USBCDC_RING_SIZE - at);
++    memcpy(usbcdc_ring + at, data, first);
++    if (n > first) memcpy(usbcdc_ring, (const uint8_t *) data + first, n - first);
++    usbcdc_head += n;
++}
++static void __not_in_flash_func(put_head)(uint type, uint len) {
++    uint32_t h = 0xD0 | type << 8 | len << 16;
++    put(&h, 4);
++}
++
++static void __noinline put_palette(void) {
++    static const uint8_t *playpal;
++    static bool calculate;
++    if (!playpal) {
++        lumpindex_t l = W_GetNumForName("PLAYPAL");
++        playpal = W_CacheLumpNum(l, PU_STATIC);
++        calculate = W_LumpLength(l) == 768;
++    }
++    int num = palette_num, mul = 0, r0 = 0, g0 = 0, b0 = 0;
++    const uint8_t *p = playpal;
++    if (num > 0 && !calculate) p += num * 768;
++    else if (num > 0 && num < 9) { mul = num * 65536 / 9; r0 = 255; }
++    else if (num >= 9 && num < 13) { mul = (num - 8) * 65536 / 8; r0 = 215; g0 = 186; b0 = 69; }
++    else if (num > 0) { mul = 65536 / 8; g0 = 256; }
++    put_head(REC_PALETTE, 768);
++    for (int i = 0; i < 256; i++, p += 3) {
++        int r = p[0], g = p[1], b = p[2];
++        r += ((r0 - r) * mul) >> 16;
++        g += ((g0 - g) * mul) >> 16;
++        b += ((b0 - b) * mul) >> 16;
++        if (usegamma) {
++            r = gammatable[usegamma - 1][r];
++            g = gammatable[usegamma - 1][g];
++            b = gammatable[usegamma - 1][b];
++        }
++        uint8_t c[3] = {r, g, b};
++        put(c, 3);
++    }
++    sent_palette = num;
++    sent_gamma = usegamma;
++    frames_to_palette = 64;
++}
++
++static void put_text(const char *s, int n) {
++    put_head(REC_INFO, n);
++    put(s, n);
++}
++static void __noinline put_info(void) {
++    extern uint32_t last_crash[3], crash_dump[32];
++    char s[80];
++    put_text(s, snprintf(s, sizeof s, "reset %d, last crash %d at %08x from %08x", watchdog_caused_reboot(),
++                         (int) last_crash[0], (uint) last_crash[1], (uint) last_crash[2]));
++    if ((last_crash[0] & 15) == 1) for (int i = 0; i < 32; i += 8)
++        put_text(s, snprintf(s, sizeof s, "%08x %08x %08x %08x %08x %08x %08x %08x", (uint) crash_dump[i],
++                             (uint) crash_dump[i+1], (uint) crash_dump[i+2], (uint) crash_dump[i+3], (uint) crash_dump[i+4],
++                             (uint) crash_dump[i+5], (uint) crash_dump[i+6], (uint) crash_dump[i+7]));
++}
++
++static uint __not_in_flash_func(draw_vpatch)(uint8_t *dest, patch_t *patch, vpatchlist_t *vp, uint off) {
++    int repeat = vp->entry.repeat;
++    dest += vp->entry.x;
++    int w = vpatch_width(patch);
++    const uint8_t *data0 = vpatch_data(patch);
++    const uint8_t *data = data0 + off;
++    if (!vpatch_has_shared_palette(patch)) {
++        const uint8_t *pal = vpatch_palette(patch);
++        switch (vpatch_type(patch)) {
++            case vp4_runs: {
++                uint8_t *p = dest;
++                uint8_t *pend = dest + w;
++                uint8_t gap;
++                while (0xff != (gap = *data++)) {
++                    p += gap;
++                    int len = *data++;
++                    for (int i = 1; i < len; i += 2) {
++                        uint v = *data++;
++                        *p++ = pal[v & 0xf];
++                        *p++ = pal[v >> 4];
++                    }
++                    if (len & 1) {
++                        *p++ = pal[(*data++) & 0xf];
++                    }
++                    assert(p <= pend);
++                    if (p == pend) break;
++                }
++                break;
++            }
++            case vp4_alpha: {
++                uint8_t *p = dest;
++                for (int i = 0; i < w / 2; i++) {
++                    uint v = *data++;
++                    if (v & 0xf) p[0] = pal[v & 0xf];
++                    if (v >> 4) p[1] = pal[v >> 4];
++                    p += 2;
++                }
++                if (w & 1) {
++                    uint v = *data++;
++                    if (v & 0xf) p[0] = pal[v & 0xf];
++                }
++                break;
++            }
++            case vp4_solid: {
++                uint8_t *p = dest;
++                for (int i = 0; i < w / 2; i++) {
++                    uint v = *data++;
++                    p[0] = pal[v & 0xf];
++                    p[1] = pal[v >> 4];
++                    p += 2;
++                }
++                if (w & 1) {
++                    uint v = *data++;
++                    p[0] = pal[v & 0xf];
++                }
++                break;
++            }
++            case vp6_runs: {
++                uint8_t *p = dest;
++                uint8_t *pend = dest + w;
++                uint8_t gap;
++                while (0xff != (gap = *data++)) {
++                    p += gap;
++                    int len = *data++;
++                    for (int i = 3; i < len; i += 4) {
++                        uint v = *data++;
++                        v |= (*data++) << 8;
++                        v |= (*data++) << 16;
++                        *p++ = pal[v & 0x3f];
++                        *p++ = pal[(v >> 6) & 0x3f];
++                        *p++ = pal[(v >> 12) & 0x3f];
++                        *p++ = pal[(v >> 18) & 0x3f];
++                    }
++                    len &= 3;
++                    if (len--) {
++                        uint v = *data++;
++                        *p++ = pal[v & 0x3f];
++                        if (len--) {
++                            v >>= 6;
++                            v |= (*data++) << 2;
++                            *p++ = pal[v & 0x3f];
++                            if (len--) {
++                                v >>= 6;
++                                v |= (*data++) << 4;
++                                *p++ = pal[v & 0x3f];
++                                assert(!len);
++                            }
++                        }
++                    }
++                    assert(p <= pend);
++                    if (p == pend) break;
++                }
++                break;
++            }
++            case vp8_runs: {
++                uint8_t *p = dest;
++                uint8_t *pend = dest + w;
++                uint8_t gap;
++                while (0xff != (gap = *data++)) {
++                    p += gap;
++                    int len = *data++;
++                    for (int i = 0; i < len; i++) {
++                        *p++ = pal[*data++];
++                    }
++                    assert(p <= pend);
++                    if (p == pend) break;
++                }
++                break;
++            }
++            case vp_border: {
++                dest[0] = (*data++);
++                uint8_t col = (*data++);
++                for (int i = 1; i < w - 1; i++) dest[i] = col;
++                dest[w-1] = (*data++);
++                break;
++            }
++            default:
++                assert(false);
++                break;
++        }
++    } else {
++        uint sp = vpatch_shared_palette(patch);
++        const uint8_t *pal16 = shared_pal8[sp];
++        assert(sp < NUM_SHARED_PALETTES);
++        switch (vpatch_type(patch)) {
++            case vp4_solid: {
++                uint8_t *p = dest;
++                for (int i = 0; i < w / 2; i++) {
++                    uint v = *data++;
++                    p[0] = pal16[v & 0xf];
++                    p[1] = pal16[v >> 4];
++                    p += 2;
++                }
++                if (w & 1) {
++                    uint v = *data++;
++                    dest[w-1] = pal16[v & 0xf];
++                }
++                break;
++            }
++            case vp4_alpha: {
++                uint8_t *p = dest;
++                for (int i = 0; i < w / 2; i++) {
++                    uint v = *data++;
++                    if (v & 0xf) p[0] = pal16[v & 0xf];
++                    if (v >> 4) p[1] = pal16[v >> 4];
++                    p += 2;
++                }
++                if (w & 1) {
++                    uint v = *data++;
++                    if (v & 0xf) p[0] = pal16[v & 0xf];
++                }
++                break;
++            }
++            default:
++                assert(false);
++        }
++    }
++    if (repeat) {
++        // we need them to be solid... which they are, but if not you'll just get some visual funk
++        //assert(vpatch_type(patch) == vp4_solid);
++        if (vp->entry.patch_handle == VPATCH_M_THERMM) w--; // hackity hack
++        for(int i=0;i<repeat*w;i++) {
++            dest[w+i] = dest[i];
++        }
++    }
++    return data - data0;
++}
++
++
++// The wipe moves at 60 steps a second whatever the frame rate.
++static void __noinline advance_wipe(void) {
++    static uint32_t last;
++    static bool regular;
++    uint32_t now = time_us_32(), steps = (now - last) / 16667;
++    if (steps > 8) { steps = 1; last = now; } else last += steps * 16667;
++    while (steps-- && wipe_min < 200) {
++        regular = !regular;
++        int new_min = 200;
++        for (int i = 0; i < SCREENWIDTH; i++) {
++            int raw = wipe_yoffsets_raw[i], v = 0;
++            if (raw < 0) {
++                if (regular) wipe_yoffsets_raw[i]++;
++            } else {
++                int dy = raw < 16 ? (1 + raw + regular) / 2 : 4;
++                v = raw + dy > 200 ? 200 : raw + dy;
++                if (raw + dy <= 200) wipe_yoffsets_raw[i] = v;
++            }
++            wipe_yoffsets[i] = v;
++            if (v < new_min) new_min = v;
++        }
++        wipe_min = new_min;
++    }
++}
++
++static void __noinline new_frame_overlays(void) {
++    if (display_video_type < FIRST_VIDEO_TYPE_WITH_OVERLAYS) return;
++    memset(vpatchlists->vpatch_next, 0, sizeof(vpatchlists->vpatch_next));
++    memset(vpatchlists->vpatch_starters, 0, sizeof(vpatchlists->vpatch_starters));
++    memset(vpatchlists->vpatch_doff, 0, sizeof(vpatchlists->vpatch_doff));
++    vpatchlist_t *overlays = vpatchlists->overlays[display_overlay_index];
++    // in reverse so the linked lists are in ascending order
++    for (int i = overlays->header.size - 1; i > 0; i--) {
++        vpatchlists->vpatch_next[i] = vpatchlists->vpatch_starters[overlays[i].entry.y];
++        vpatchlists->vpatch_starters[overlays[i].entry.y] = i;
++    }
++    if (display_video_type == VIDEO_TYPE_WIPE) advance_wipe();
++}
++
++// Picks up the next frame from the game, if there is one. While a game is being saved flash can't be
++// read, so everything up to the VIDEO_TYPE_SAVING check has to be in RAM.
++static bool __not_in_flash_func(take_frame)(void) {
++    if (!sem_available(&render_frame_ready)) return false;
++    sem_acquire_blocking(&render_frame_ready);
++    bool was_saving = display_video_type == VIDEO_TYPE_SAVING;
++    display_video_type = next_video_type;
++    display_frame_index = next_frame_index;
++    display_overlay_index = next_overlay_index;
++    bool saving = display_video_type == VIDEO_TYPE_SAVING;
++    if (saving != was_saving) usbcdc_pause(saving);
++    sem_release(&display_frame_freed);
++    if (saving) return false;
++    new_frame_overlays();
++    return true;
++}
++
++static const uint8_t *__not_in_flash_func(wipe_row)(int y, uint8_t *d) {
++    const uint8_t *src = y < MAIN_VIEWHEIGHT ? frame_buffer[display_frame_index]
++                                             : frame_buffer[display_frame_index ^ 1] - 32 * SCREENWIDTH;
++    src += y * SCREENWIDTH;
++    for (int i = 0; i < SCREENWIDTH; i++) {
++        int rel = y - wipe_yoffsets[i];
++        d[i] = rel < 0 ? src[i] : ((const uint8_t *) wipe_linelookup[rel])[i];
++    }
++    return d;
++}
++
++// Returns row y of the picture, drawing the status bar, menus and so on over it if there are any.
++static const uint8_t *__not_in_flash_func(compose_row)(int y) {
++    uint8_t *buf = row_buf[y & 1];
++    const uint8_t *src;
++    if (display_video_type == VIDEO_TYPE_WIPE) src = wipe_row(y, buf);
++    else if (y < MAIN_VIEWHEIGHT) src = frame_buffer[display_frame_index] + y * SCREENWIDTH;
++    else if (display_video_type == VIDEO_TYPE_SINGLE) src = frame_buffer[display_frame_index ^ 1] + (y - 32) * SCREENWIDTH;
++    else src = buf;                             // the status bar covers all of it
++
++    if (display_video_type < VIDEO_TYPE_DOUBLE) {   // nothing to show yet
++        memset(buf, 0, SCREENWIDTH);
++        return buf;
++    }
++    uint8_t *vnext = vpatchlists->vpatch_next;
++    int prev = 0;
++    for (int vp = vpatchlists->vpatch_starters[y]; vp;) {
++        int next = vnext[vp];
++        while (vnext[prev] && vnext[prev] < vp) prev = vnext[prev];
++        vnext[vp] = vnext[prev];
++        vnext[prev] = vp;
++        prev = vp;
++        vp = next;
++    }
++    if (src != buf) memcpy(buf, src, SCREENWIDTH);
++    vpatchlist_t *overlays = vpatchlists->overlays[display_overlay_index];
++    prev = 0;
++    for (int vp = vnext[prev]; vp; vp = vnext[prev]) {
++        patch_t *patch = resolve_vpatch_handle(overlays[vp].entry.patch_handle);
++        int yoff = y - overlays[vp].entry.y;
++        if (yoff < vpatch_height(patch)) {
++            vpatchlists->vpatch_doff[vp] = draw_vpatch(buf, patch, &overlays[vp], vpatchlists->vpatch_doff[vp]);
++            prev = vp;
++        } else {
++            vnext[prev] = vnext[vp];
++        }
++    }
++    return buf;
++}
++
++static void __noinline start_frame(void) {
++    uint32_t f[2] = {'D' | 'O' << 8 | 'O' << 16 | 'M' << 24, frame_number++};
++    put_head(REC_FRAME, 8);
++    put(f, 8);
++    if (resend || palette_num != sent_palette || usegamma != sent_gamma || !--frames_to_palette) put_palette();
++    resend = false;
++}
++
++static void __not_in_flash_func(refill)(void) {
++    if (display_video_type == VIDEO_TYPE_SAVING) {
++        if (!take_frame()) return;
++        row = -1;                   // that frame is skipped; the next one is along shortly
++    }
++    uint32_t head_was = usbcdc_head;
++    static uint8_t scans;
++    static bool touch_report;
++    if (touch_update() && !(++scans & 15)) touch_report = true;
++    if (!playing || !usbcdc_open()) {   // nobody is watching: let the game run on regardless
++        row = -1;
++        take_frame();
++        return;
++    }
++    while (usbcdc_space() >= 1000) {
++        if (want_info) {
++            put_info();
++            want_info = false;
++        }
++        if (touch_report) {
++            uint8_t t[1 + 2 * TOUCH_KEYS] = {touch_held};
++            memcpy(t + 1, touch_level, 2 * TOUCH_KEYS);
++            put_head(REC_TOUCH, sizeof t);
++            put(t, sizeof t);
++            touch_report = false;
++        }
++        uint8_t out = audio_packets_out;
++        if (out != audio_packets_in) {
++            put_head(REC_AUDIO, sizeof(audio_packet_t));
++            put(&audio_packets[out % AUDIO_PACKETS], sizeof(audio_packet_t));
++            audio_packets_out = out + 1;
++            continue;
++        }
++        if (row < 0) {
++            if (!take_frame()) break;
++            start_frame();
++            memset(row_buf[1], 0, SCREENWIDTH);     // row 0 has nothing above it
++            row = 0;
++        } else if (row < SCREENHEIGHT) {
++            const uint8_t *src = compose_row(row);
++            uint n = pack_row(packed, src, row_buf[~row & 1]);
++            uint8_t y = row++;
++            put_head(REC_PACKED, 1 + n);
++            put(&y, 1);
++            put(packed, n);
++        } else {
++            put_head(REC_END, 0);
++            row = -1;
++        }
++    }
++    if (usbcdc_head != head_was) usbcdc_kick();
++}
++
++// Once a millisecond, so that a new frame is noticed even when USB has gone quiet.
++void __not_in_flash_func(stream_tick)(void) {
++    touch_tick();
++    *(io_rw_32 *) (PPB_BASE + M0PLUS_NVIC_ISPR_OFFSET) = 1u << USBCDC_REFILL_IRQ;
++}
++#pragma GCC pop_options
++
++static void core1(void) {
++    irq_set_exclusive_handler(USBCDC_REFILL_IRQ, refill);
++    irq_set_priority(USBCDC_REFILL_IRQ, 0xc0);
++    irq_set_enabled(USBCDC_REFILL_IRQ, true);
++    touch_init();
++    usbcdc_init();
++    extern void start_tick(void);
++    start_tick();
++    sem_release(&core1_launch);
++    while (true) {
++        pd_core1_loop();
++        tight_loop_contents();
++    }
++}
++
++void I_InitGraphics(void) {
++    for (int i = 0; i < NUM_SHARED_PALETTES; i++) {
++        patch_t *patch = resolve_vpatch_handle(vpatch_for_shared_palette[i]);
++        shared_pal8[i] = vpatch_palette(patch);
++    }
++    sem_init(&render_frame_ready, 0, 2);
++    sem_init(&display_frame_freed, 1, 2);
++    sem_init(&core1_launch, 0, 1);
++    usbcdc_reset();             // before pd_init, which keeps its overlay lists in USB RAM
++    pd_init();
++    multicore_launch_core1(core1);
++    sem_acquire_blocking(&core1_launch);
++#if USE_ZONE_FOR_MALLOC
++    disallow_core1_malloc = true;
++#endif
++    initialized = true;
++}
++
++void I_StartTic(void) { if (initialized) I_GetEvent(); }
++void I_SetPaletteNum(int doompalette) { palette_num = doompalette; }
++
++void I_ShutdownGraphics(void) {}
++void I_StartFrame(void) {}
++void I_SetWindowTitle(const char *title) {}
++void I_FinishUpdate(void) {}
++void I_BindVideoVariables(void) {}
++void I_UpdateNoBlit(void) {}
++int I_GetPaletteIndex(int r, int g, int b) { return 0; }
++void I_GraphicsCheckCommandLine(void) {}
++void I_CheckIsScreensaver(void) {}
++void I_DisplayFPSDots(boolean dots_on) {}
++#endif
+diff --git a/src/pico/piconet.c b/src/pico/piconet.c
+index f0c9aa6..b16f00a 100644
+--- a/src/pico/piconet.c
++++ b/src/pico/piconet.c
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: BSD-3-Clause
+  */
+ 
++#if !USB_STREAM
+ #include <stdio.h>
+ #include <string.h>
+ #include "piconet.h"
+@@ -934,4 +935,5 @@ int piconet_get_lobby_state(lobby_state_t *ls) {
+     return -1;
+ }
+ 
+-#endif
+\ No newline at end of file
++#endif
++#endif
+diff --git a/src/pico/stubs.c b/src/pico/stubs.c
+index a83cbd5..97402f1 100644
+--- a/src/pico/stubs.c
++++ b/src/pico/stubs.c
+@@ -26,4 +26,7 @@ int stricmp(const char *a, const char *b) {
+     return strnicmp(a, b, strlen(a));
+ }
+ 
+-#endif
+\ No newline at end of file
++#endif
++#if USB_STREAM
++void piconet_stop(void) {}      // no multiplayer
++#endif
+diff --git a/src/pico/touch.pio b/src/pico/touch.pio
+new file mode 100644
+index 0000000..11ebfd8
+--- /dev/null
++++ b/src/pico/touch.pio
+@@ -0,0 +1,23 @@
++; Charges a bare pin, lets go, and counts how long the chip's own pull-down takes to drain it.
++; A finger on the pin makes that slower. In: repetitions - 1, count budget. Out: what's left of the budget.
++.program touch
++.wrap_target
++    pull block
++    mov y, osr
++    pull block
++    mov x, osr
++rep:
++    set pins, 1
++    set pindirs, 1 [31]
++    nop [31]
++    set pindirs, 0
++loop:
++    jmp pin high
++    jmp y-- rep
++    jmp done
++high:
++    jmp x-- loop
++done:
++    mov isr, x
++    push block
++.wrap
+diff --git a/src/pico/usbcdc.c b/src/pico/usbcdc.c
+new file mode 100644
+index 0000000..72b66a6
+--- /dev/null
++++ b/src/pico/usbcdc.c
+@@ -0,0 +1,317 @@
++#if USB_STREAM
++#include "usbcdc.h"
++#include <string.h>
++#include "pico.h"
++#include "pico/bootrom.h"
++#include "hardware/irq.h"
++#include "hardware/resets.h"
++#include "hardware/structs/usb.h"
++#include "hardware/sync.h"
++
++#define usb_hw_set ((usb_hw_t *) hw_set_alias_untyped(usb_hw))
++#define usb_hw_clear ((usb_hw_t *) hw_clear_alias_untyped(usb_hw))
++
++// Endpoints: 1 IN = notifications (never used, but the class asks for it), 2 OUT = from host, 3 IN = to host
++#define DP_EP0   0x100u
++#define DP_NOTIF 0x180u
++#define DP_RX    0x1c0u
++#define DP_TX    0x200u   // two 64-byte buffers
++
++#define DPRAM8(off) ((uint8_t *) (USBCTRL_DPRAM_BASE + (off)))
++
++uint8_t __aligned(4) usbcdc_ring[USBCDC_RING_SIZE];
++volatile uint32_t usbcdc_head, usbcdc_tail;
++
++static const uint8_t dev_desc[18] = {
++        18, 1, 0x00, 0x02, 2 /* CDC */, 0, 0, 64, 0x8A, 0x2E, 0x0A, 0x00, 0x00, 0x01, 1, 2, 0, 1};
++
++static const uint8_t cfg_desc[67] = {
++        9, 2, 67, 0, 2, 1, 0, 0x80, 125,
++        9, 4, 0, 0, 1, 2, 2, 0, 0,             // control interface
++        5, 0x24, 0, 0x10, 0x01,
++        5, 0x24, 1, 0, 1,
++        4, 0x24, 2, 2,
++        5, 0x24, 6, 0, 1,
++        7, 5, 0x81, 3, 8, 0, 16,
++        9, 4, 1, 0, 2, 10, 0, 0, 0,            // data interface
++        7, 5, 0x02, 2, 64, 0, 0,
++        7, 5, 0x83, 2, 64, 0, 0};
++
++static const char *const strings[] = {"pico-doom", "Pico DOOM"};
++
++static uint8_t line_coding[7] = {0x00, 0xC2, 0x01, 0x00, 0, 0, 8};   // 115200 8N1
++
++static struct {
++    const uint8_t *in_data;     // rest of a control reply
++    uint16_t in_left;
++    uint8_t new_addr;
++    uint8_t ep0_pid;            // next PID for EP0 IN
++    bool in_zlp;
++    bool line_coding_next;      // the next EP0 OUT packet is a line coding
++    volatile bool configured, dtr;
++    uint8_t tx_next;            // 0/1: buffer to fill next, which is also its data PID
++    bool tx_full;               // last packet was full size, so a short one must follow
++    uint8_t rx_pid;
++} u;
++
++bool usbcdc_open(void) { return u.configured && u.dtr; }
++
++// The controller runs from another clock: AVAILABLE has to be written a little after the rest.
++static inline void settle(void) {
++    __asm volatile ("b 1f\n1: b 1f\n1: b 1f\n1: b 1f\n1: b 1f\n1: b 1f\n1:\n" : : : "memory");
++}
++static inline void arm(io_rw_32 *reg, uint32_t v) {
++    *reg = v;
++    settle();
++    *reg = v | USB_BUF_CTRL_AVAIL;
++}
++
++static void ep0_in(const void *data, uint n) {
++    memcpy(DPRAM8(DP_EP0), data, n);
++    arm(&usb_dpram->ep_buf_ctrl[0].in, n | USB_BUF_CTRL_FULL | (u.ep0_pid ? USB_BUF_CTRL_DATA1_PID : 0));
++    u.ep0_pid ^= 1;
++}
++static void ep0_out(void) { arm(&usb_dpram->ep_buf_ctrl[0].out, 64 | USB_BUF_CTRL_DATA1_PID); }
++
++static void ep0_in_more(void) {
++    uint n = MIN(u.in_left, 64);
++    ep0_in(u.in_data, n);
++    u.in_data += n;
++    u.in_left -= n;
++    if (n < 64) u.in_zlp = false;
++}
++static void reply(const uint8_t *data, uint n, uint asked) {
++    u.in_zlp = n < asked && !(n & 63);
++    u.in_data = data;
++    u.in_left = MIN(n, asked);
++    ep0_in_more();
++}
++static void ack(void) { u.in_zlp = false; ep0_in(NULL, 0); }
++static void stall(void) {
++    usb_hw_set->ep_stall_arm = USB_EP_STALL_ARM_EP0_IN_BITS | USB_EP_STALL_ARM_EP0_OUT_BITS;
++    usb_dpram->ep_buf_ctrl[0].in = USB_BUF_CTRL_STALL;
++    usb_dpram->ep_buf_ctrl[0].out = USB_BUF_CTRL_STALL;
++}
++
++static void rx_arm(void) {
++    arm(&usb_dpram->ep_buf_ctrl[2].out, 64 | (u.rx_pid ? USB_BUF_CTRL_DATA1_PID : 0));
++    u.rx_pid ^= 1;
++}
++static void abort_ep(uint bit) {
++    if (rp2040_chip_version() >= 2) {
++        usb_hw_set->abort = bit;
++        for (int i = 0; i < 100000 && !(usb_hw->abort_done & bit); i++) tight_loop_contents();
++        usb_hw_clear->abort_done = bit;
++        usb_hw_clear->abort = bit;
++    }
++}
++static void tx_reset(void) {
++    abort_ep(1u << 6);
++    usb_dpram->ep_buf_ctrl[3].in = USB_BUF_CTRL_SEL;
++    u.tx_next = 0;
++    u.tx_full = false;
++}
++static void rx_reset(void) {
++    abort_ep(1u << 5);
++    usb_dpram->ep_buf_ctrl[2].out = 0;
++    u.rx_pid = 0;
++    rx_arm();
++}
++
++static void configure(void) {
++    usb_dpram->ep_ctrl[0].in = EP_CTRL_ENABLE_BITS | (3u << EP_CTRL_BUFFER_TYPE_LSB) | DP_NOTIF;
++    usb_dpram->ep_ctrl[1].out = EP_CTRL_ENABLE_BITS | EP_CTRL_INTERRUPT_PER_BUFFER | (2u << EP_CTRL_BUFFER_TYPE_LSB) | DP_RX;
++    usb_dpram->ep_ctrl[2].in = EP_CTRL_ENABLE_BITS | EP_CTRL_DOUBLE_BUFFERED_BITS | EP_CTRL_INTERRUPT_PER_BUFFER |
++                               (2u << EP_CTRL_BUFFER_TYPE_LSB) | DP_TX;
++    tx_reset();
++    rx_reset();
++    u.configured = true;
++}
++
++static void setup_packet(void) {
++    static uint8_t small[64];
++    const uint8_t *s = (const uint8_t *) usb_dpram->setup_packet;
++    uint type = s[0], req = s[1], value = s[2] | s[3] << 8, index = s[4] | s[5] << 8, len = s[6] | s[7] << 8;
++    usb_dpram->ep_buf_ctrl[0].in = 0;
++    u.ep0_pid = 1;
++    u.in_left = 0;
++    u.in_zlp = false;
++    u.line_coding_next = false;
++    bool is_class = (type & 0x60) == 0x20;
++    if (is_class) {
++        switch (req) {
++            case 0x20:  // set line coding: 7 bytes follow
++                u.line_coding_next = true;
++                ep0_out();
++                return;
++            case 0x21:
++                reply(line_coding, 7, len);
++                return;
++            case 0x22:
++                u.dtr = value & 1;
++                ack();
++                return;
++            case 0x23:
++                ack();
++                return;
++        }
++    } else if (!(type & 0x60)) {
++        switch (req) {
++            case 0:     // get status
++                small[0] = small[1] = 0;
++                reply(small, 2, len);
++                return;
++            case 1:     // clear feature
++                if ((type & 31) == 2 && index == 0x83) tx_reset();
++                if ((type & 31) == 2 && index == 0x02) rx_reset();
++                ack();
++                return;
++            case 3:
++            case 11:
++                ack();
++                return;
++            case 5:
++                u.new_addr = value & 127;
++                ack();
++                return;
++            case 6: {
++                uint i = value & 255;
++                if ((value >> 8) == 1) { reply(dev_desc, sizeof dev_desc, len); return; }
++                if ((value >> 8) == 2) { reply(cfg_desc, sizeof cfg_desc, len); return; }
++                if ((value >> 8) == 3 && i <= count_of(strings)) {
++                    uint n = 2;
++                    if (!i) { small[n++] = 9; small[n++] = 4; }
++                    else for (const char *p = strings[i - 1]; *p; p++) { small[n++] = *p; small[n++] = 0; }
++                    small[0] = n;
++                    small[1] = 3;
++                    reply(small, n, len);
++                    return;
++                }
++                break;
++            }
++            case 8:
++                small[0] = u.configured;
++                reply(small, 1, len);
++                return;
++            case 9:
++                if (value) configure(); else u.configured = false;
++                ack();
++                return;
++            case 10:
++                small[0] = 0;
++                reply(small, 1, len);
++                return;
++        }
++    }
++    stall();
++}
++
++static void ep0_out_done(void) {
++    if (u.line_coding_next) {
++        u.line_coding_next = false;
++        memcpy(line_coding, DPRAM8(DP_EP0), 7);
++        // Opening the port at 1200 baud is the usual "go to flashing mode" request.
++        if ((line_coding[0] | line_coding[1] << 8 | line_coding[2] << 16) == 1200) reset_usb_boot(0, 0);
++        ack();
++    }
++}
++static void ep0_in_done(void) {
++    if (u.new_addr) {
++        usb_hw->dev_addr_ctrl = u.new_addr;
++        u.new_addr = 0;
++    } else if (u.in_left || u.in_zlp) {
++        ep0_in_more();
++    } else {
++        ep0_out();      // status stage of a reply; harmless otherwise
++    }
++}
++
++static void __not_in_flash_func(tx_pump)(void) {
++    if (!u.configured) return;
++    // Writing halves of the register leaves the other buffer alone.
++    volatile uint16_t *ctrl = (volatile uint16_t *) &usb_dpram->ep_buf_ctrl[3].in;
++    while (!(ctrl[u.tx_next] & USB_BUF_CTRL_AVAIL)) {
++        uint32_t tail = usbcdc_tail, n = usbcdc_head - tail;
++        if (!n && !u.tx_full) return;
++        if (n > 64) n = 64;
++        uint32_t at = tail & (USBCDC_RING_SIZE - 1);
++        uint8_t *dst = DPRAM8(DP_TX + 64 * u.tx_next);
++        if (n == 64 && !(at & 3) && at + 64 <= USBCDC_RING_SIZE) {
++            const uint32_t *s = (const uint32_t *) (usbcdc_ring + at);
++            uint32_t *d = (uint32_t *) dst;
++            for (int i = 0; i < 16; i += 4) { d[i] = s[i]; d[i+1] = s[i+1]; d[i+2] = s[i+2]; d[i+3] = s[i+3]; }
++        } else {
++            for (uint i = 0; i < n; i++) dst[i] = usbcdc_ring[(at + i) & (USBCDC_RING_SIZE - 1)];
++        }
++        usbcdc_tail = tail + n;
++        u.tx_full = n == 64;
++        uint16_t v = n | USB_BUF_CTRL_FULL | (u.tx_next ? USB_BUF_CTRL_DATA1_PID : 0);
++        ctrl[u.tx_next] = v;
++        settle();
++        ctrl[u.tx_next] = v | USB_BUF_CTRL_AVAIL;
++        u.tx_next ^= 1;
++    }
++}
++
++static void bus_events(uint32_t ints) {
++    if (ints & USB_INTS_BUS_RESET_BITS) {
++        usb_hw_clear->sie_status = USB_SIE_STATUS_BUS_RESET_BITS;
++        usb_hw->dev_addr_ctrl = 0;
++        u.new_addr = 0;
++        u.configured = u.dtr = false;
++    }
++    if (ints & USB_INTS_SETUP_REQ_BITS) {
++        usb_hw_clear->sie_status = USB_SIE_STATUS_SETUP_REC_BITS;
++        setup_packet();
++    }
++}
++static void other_buffers(uint32_t done) {
++    if (done & 1) ep0_in_done();
++    if (done & 2) ep0_out_done();
++    if (done & (1u << 5)) {
++        uint n = usb_dpram->ep_buf_ctrl[2].out & USB_BUF_CTRL_LEN_MASK;
++        const uint8_t *p = DPRAM8(DP_RX);
++        for (uint i = 0; i < n; i++) usbcdc_rx(p[i]);
++        rx_arm();
++    }
++}
++
++static void __not_in_flash_func(usb_irq)(void) {
++    uint32_t ints = usb_hw->ints;
++    bool sent = false;
++    if (ints & USB_INTS_BUFF_STATUS_BITS) {
++        uint32_t done = usb_hw->buf_status;
++        usb_hw_clear->buf_status = done;
++        sent = done & (1u << 6);
++        if (done & ~(1u << 6)) other_buffers(done);
++    }
++    if (ints & (USB_INTS_BUS_RESET_BITS | USB_INTS_SETUP_REQ_BITS)) bus_events(ints);
++    tx_pump();
++    if (sent && usbcdc_space() >= USBCDC_RING_SIZE / 2) *(io_rw_32 *) (PPB_BASE + M0PLUS_NVIC_ISPR_OFFSET) = 1u << USBCDC_REFILL_IRQ;
++}
++
++void __not_in_flash_func(usbcdc_kick)(void) {
++    *(io_rw_32 *) (PPB_BASE + M0PLUS_NVIC_ISPR_OFFSET) = 1u << USBCTRL_IRQ;
++}
++void __not_in_flash_func(usbcdc_pause)(bool paused) {
++    *(io_rw_32 *) (PPB_BASE + (paused ? M0PLUS_NVIC_ICER_OFFSET : M0PLUS_NVIC_ISER_OFFSET)) = 1u << USBCTRL_IRQ;
++    __dsb();
++    __isb();
++}
++
++void usbcdc_reset(void) {
++    reset_unreset_block_num_wait_blocking(RESET_USBCTRL);
++    memset(DPRAM8(0), 0, 0x280);
++}
++
++void usbcdc_init(void) {
++    irq_set_exclusive_handler(USBCTRL_IRQ, usb_irq);
++    usb_hw->muxing = USB_USB_MUXING_TO_PHY_BITS | USB_USB_MUXING_SOFTCON_BITS;
++    usb_hw->pwr = USB_USB_PWR_VBUS_DETECT_BITS | USB_USB_PWR_VBUS_DETECT_OVERRIDE_EN_BITS;
++    usb_hw->main_ctrl = USB_MAIN_CTRL_CONTROLLER_EN_BITS;
++    usb_hw->sie_ctrl = USB_SIE_CTRL_EP0_INT_1BUF_BITS;
++    usb_hw->inte = USB_INTS_BUFF_STATUS_BITS | USB_INTS_BUS_RESET_BITS | USB_INTS_SETUP_REQ_BITS;
++    irq_set_enabled(USBCTRL_IRQ, true);
++    usb_hw_set->sie_ctrl = USB_SIE_CTRL_PULLUP_EN_BITS;
++}
++#endif
+diff --git a/src/pico/usbcdc.h b/src/pico/usbcdc.h
+new file mode 100644
+index 0000000..02d7c8b
+--- /dev/null
++++ b/src/pico/usbcdc.h
+@@ -0,0 +1,22 @@
++// Tiny USB serial device for the RP2040, made for one job: pushing a lot of data to the host with
++// very little RAM and CPU. Everything runs on the core that calls usbcdc_init().
++#pragma once
++#include <stdint.h>
++#include <stdbool.h>
++
++#define USBCDC_RING_SIZE 2048u            // power of 2
++
++// The USB interrupt pends this (software) interrupt whenever there is room to send more.
++#define USBCDC_REFILL_IRQ 31
++
++extern uint8_t usbcdc_ring[USBCDC_RING_SIZE];
++extern volatile uint32_t usbcdc_head, usbcdc_tail;  // free running; head = written, tail = sent
++
++void usbcdc_reset(void);                  // call first; clears the first 0x280 bytes of USB RAM, which it uses
++void usbcdc_init(void);
++bool usbcdc_open(void);                   // the host has the port open
++void usbcdc_kick(void);                   // call after moving usbcdc_head, and only then: it leads to another refill
++void usbcdc_pause(bool paused);           // stops the interrupt while flash can't be read
++void usbcdc_rx(uint8_t c);                // supplied by the user, called from the USB interrupt
++
++static inline uint32_t usbcdc_space(void) { return USBCDC_RING_SIZE - (usbcdc_head - usbcdc_tail); }
+diff --git a/src/pico/usbpack.h b/src/pico/usbpack.h
+new file mode 100644
+index 0000000..6d48216
+--- /dev/null
++++ b/src/pico/usbpack.h
+@@ -0,0 +1,41 @@
++// Squeezes a row of palette indexes, using the row above it. Bits go out lowest first. Per pixel:
++//   0                same as the pixel above
++//   10               same as the pixel to the left
++//   110 + 4 bits     same high half as the pixel above, new low half (DOOM's colours come in ramps of 16)
++//   111 + 8 bits     anything else
++// Real gameplay comes out at about a third of its size, much the same as zlib, at a fraction of the work.
++#pragma once
++#include <stdint.h>
++#include "pico.h"
++
++#define PACK_MAX (320 * 11 / 8 + 4)
++
++// p and above have to be word aligned, out halfword aligned. Returns the number of bytes.
++static uint __not_in_flash_func(pack_row)(uint8_t *out, const uint8_t *p, const uint8_t *above) {
++    uint16_t *o = (uint16_t *) out;
++    const uint8_t *end = p + 320;
++    uint32_t bits = 0;
++    uint n = 0, left = 0;
++    while (p < end) {
++        if (*(const uint32_t *) p == *(const uint32_t *) above) {
++            n += 4;
++            left = p[3];
++            p += 4;
++            above += 4;
++        } else {
++            const uint8_t *stop = p + 4;
++            do {
++                uint v = *p++, a = *above++;
++                if (v == a) n += 1;
++                else if (v == left) { bits |= 1u << n; n += 2; }
++                else if ((v ^ a) < 16) { bits |= (3 | (v & 15) << 3) << n; n += 7; }
++                else { bits |= (7 | v << 3) << n; n += 11; }
++                left = v;
++                if (n >= 16) { *o++ = bits; bits >>= 16; n -= 16; }
++            } while (p < stop);
++        }
++        if (n >= 16) { *o++ = bits; bits >>= 16; n -= 16; }
++    }
++    if (n) *o = bits;
++    return (uint8_t *) o - out + (n + 7) / 8;
++}
+diff --git a/src/pico/usbstream.h b/src/pico/usbstream.h
+new file mode 100644
+index 0000000..9832ad5
+--- /dev/null
++++ b/src/pico/usbstream.h
+@@ -0,0 +1,27 @@
++// The stream to the browser page: records of 0xD0, type, 16-bit LE length, payload.
++#pragma once
++#include <stdint.h>
++#include <stdbool.h>
++
++enum {
++    REC_FRAME = 1,      // "DOOM", frame number
++    REC_PALETTE = 2,    // 256 x RGB
++    REC_ROWS = 3,       // first row, count, pixels
++    REC_PACKED = 4,     // first row, packed row
++    REC_END = 5,        // show the picture
++    REC_INFO = 6,       // text
++    REC_AUDIO = 7,
++    REC_TOUCH = 8,
++};
++
++// Sound: written by whichever core mixes, sent by core 1.
++typedef struct {
++    struct { int16_t value, index; } start[2];
++    uint8_t data[512];
++} audio_packet_t;
++#define AUDIO_PACKETS 4u
++extern audio_packet_t audio_packets[AUDIO_PACKETS];
++extern volatile uint8_t audio_packets_in, audio_packets_out;
++
++// Next key from the page: bit 8 = pressed, low byte = scancode. -1 if none.
++int stream_next_key(void);
