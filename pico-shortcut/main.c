@@ -1,4 +1,4 @@
-// The Pico as a tiny keyboard: the white BOOTSEL button starts dictation, a tap on the left edge presses Enter.
+// The Pico as a tiny keyboard: the white BOOTSEL button starts dictation, a tap on the right edge presses Enter.
 // Ways back to flashing mode without unplugging: 'R' or 1200 baud on the serial port, or two crashes in a row.
 #include "pico/stdlib.h"
 #include "pico/bootrom.h"
@@ -60,27 +60,32 @@ void tud_cdc_line_coding_cb(uint8_t itf, cdc_line_coding_t const *c) {
     if (c->bit_rate == 1200) reset_usb_boot(0, 0);
 }
 
-// True when the left edge has just been tapped: touched and let go, with nothing else held meanwhile.
+// True when the right edge has just been tapped: touched and let go, with nothing else happening meanwhile.
+// The left edge may be held, to hold the board, but not let go of or grabbed around the tap.
 static bool tapped(bool button) {
-    static uint32_t began, ended, button_at;
-    static bool touching, clean;
+    static uint32_t began, ended, button_at, left_at;
+    static bool touching, clean, left;
     uint32_t now = to_ms_since_boot(get_absolute_time());
-    bool left = touch_held & TOUCH_LEFT, right = touch_held & TOUCH_RIGHT, result = false;
+    bool right = touch_held & TOUCH_RIGHT, result = false;
     if (button) button_at = now;
-    if (left && !touching) {
-        began = now;
-        clean = now - ended >= CLEAR_MS && now - button_at >= AFTER_BUTTON_MS;
+    if (left != !!(touch_held & TOUCH_LEFT)) {
+        left = !left;
+        left_at = now;
     }
-    if (button || right) clean = false;
-    if (!left && touching) {
+    if (right && !touching) {
+        began = now;
+        clean = now - ended >= CLEAR_MS && now - button_at >= AFTER_BUTTON_MS && now - left_at >= CLEAR_MS;
+    }
+    if (button || left_at == now) clean = false;
+    if (!right && touching) {
         ended = now;
         uint32_t held = now - began;
         result = clean && held >= TAP_MIN_MS && held <= TAP_MAX_MS;
         char s[40];
-        snprintf(s, sizeof s, "left %u ms %s\r\n", (uint) held, result ? "tap" : clean ? "ignored" : "not clean");
+        snprintf(s, sizeof s, "right %u ms %s\r\n", (uint) held, result ? "tap" : clean ? "ignored" : "not clean");
         say(s);
     }
-    touching = left;
+    touching = right;
     return result;
 }
 

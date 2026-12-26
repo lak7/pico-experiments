@@ -10,16 +10,16 @@
 #define BUDGET 8000
 #define PRESS (4 * REPS)            // extra counts, added up over a key's pins, that mean "touched"
 #define RELEASE (2 * REPS)
-#define STUCK_SCANS 2900            // recalibrate a key held for this many scans (about 17 s)
+#define STUCK_SCANS 2500            // recalibrate a key held for this many scans (about 17 s)
 #define SETTLE_SCANS 24
 
-// With USB at the top: keys 0-4 go down the left edge, 5 and 6 go up the right edge.
-// GP22 and GP26-28 stay unused: they sit around RUN and 3V3_EN, and a finger there restarts the Pico.
-static const uint8_t pins[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
-static const uint8_t key_of[] = {0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5, 6, 6, 6, 6};
+// With USB at the top: keys 0-4 go down the left edge, 5-7 go up the right edge.
+// Key 7 (GP22, GP26-28) sits around RUN and 3V3_EN: a finger that also touches those can restart the Pico.
+static const uint8_t pins[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 26, 27, 28};
+static const uint8_t key_of[] = {0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7};
 #define NPINS count_of(pins)
 #define LANES 4                     // readings at once, always on pins far apart
-#define PER_LANE 6
+#define PER_LANE 7
 
 static uint16_t raw[NPINS];
 static int32_t base[NPINS];         // resting value, 1/256ths
@@ -76,7 +76,7 @@ bool touch_update(void) {
     for (uint k = 0; k < TOUCH_KEYS; k++) {
         int l = touch_level[k], near = 0;
         if (k != 0 && k != 5) near = touch_level[k - 1];
-        if (k != 4 && k != 6 && touch_level[k + 1] > near) near = touch_level[k + 1];
+        if (k != 4 && k != 7 && touch_level[k + 1] > near) near = touch_level[k + 1];
         if (touch_held & (1u << k)) {
             bool stuck = ++since[k] > STUCK_SCANS;
             if (stuck) {
