@@ -4,3 +4,5 @@ __pycache__/
 pico-doom/tools/
 pico-doom/build/
 pico-doom/doom/
+pico-shortcut/build/
+pico-shortcut/build.log
