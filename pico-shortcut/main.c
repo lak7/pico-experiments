@@ -22,7 +22,7 @@
 #define AFTER_BUTTON_MS 400         // fingers steady the board around a click
 
 #define LED 25
-#define BLINK_MS 50                 // each half of a blink while Claude needs an answer
+#define BLINK_MS 150                // each half of a blink while Claude needs an answer
 #define NEWS_MS 10000               // light off if light.py has gone quiet
 #define POLL_MS 5
 #define STEADY 4                    // readings in a row before a change counts
@@ -92,7 +92,7 @@ static bool tapped(bool button) {
     return result;
 }
 
-// 'W': Claude is working, steady. 'N': Claude needs an answer, fast blinking. 'O': off.
+// 'W': Claude is working, steady. 'N': Claude needs an answer, blinking. 'O': off.
 static char claude = 'O';
 static uint32_t claude_at;
 

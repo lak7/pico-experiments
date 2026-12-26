@@ -5,7 +5,7 @@ The Pico acts as a small keyboard.
 - White BOOTSEL button: types Cmd+; which starts and stops dictation in Deepgram Saga
 - Short tap on the right edge (USB at the top): presses Enter, and the green light blinks. Brushing it or holding the board does nothing.
 - Left edge: free for now
-- Green light: steady while any Claude Code session is working, blinking very fast while any needs an approval or an answer, off otherwise. Pressing something flips it for a moment.
+- Green light: steady while any Claude Code session is working, blinking while any needs an approval or an answer, off otherwise. Pressing something flips it for a moment.
 
 The right edge also has the Pico's reset pin (11th from the USB end) and power switch pin (4th). A finger there can restart the Pico; tape over them prevents it. The other pins in the top 6 are power pins and can't feel touch.
 

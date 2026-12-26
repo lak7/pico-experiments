@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """Tells the Pico's light what Claude Code is doing, for all sessions on this Mac together:
-steady while any is working, fast blinking while any needs an answer, off otherwise.
+steady while any is working, blinking while any needs an answer, off otherwise.
 
 It reads the status each session keeps in ~/.claude/sessions. `light.py status` prints it and exits.
 Run by a login item: see light.sh. Only the standard library, so that it needs no setup.
