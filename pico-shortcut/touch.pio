@@ -1,0 +1,23 @@
+; Charges a bare pin, lets go, and counts how long the chip's own pull-down takes to drain it.
+; A finger on the pin makes that slower. In: repetitions - 1, count budget. Out: what's left of the budget.
+.program touch
+.wrap_target
+    pull block
+    mov y, osr
+    pull block
+    mov x, osr
+rep:
+    set pins, 1
+    set pindirs, 1 [31]
+    nop [31]
+    set pindirs, 0
+loop:
+    jmp pin high
+    jmp y-- rep
+    jmp done
+high:
+    jmp x-- loop
+done:
+    mov isr, x
+    push block
+.wrap
