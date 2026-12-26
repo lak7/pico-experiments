@@ -1,4 +1,5 @@
 // The Pico as a tiny keyboard: the white BOOTSEL button starts dictation, a tap on the right edge presses Enter.
+// Its light shows what Claude Code is doing; light.py on the Mac tells it.
 // Ways back to flashing mode without unplugging: 'R' or 1200 baud on the serial port, or two crashes in a row.
 #include "pico/stdlib.h"
 #include "pico/bootrom.h"
@@ -21,6 +22,8 @@
 #define AFTER_BUTTON_MS 400         // fingers steady the board around a click
 
 #define LED 25
+#define BLINK_MS 50                 // each half of a blink while Claude needs an answer
+#define NEWS_MS 10000               // light off if light.py has gone quiet
 #define POLL_MS 5
 #define STEADY 4                    // readings in a row before a change counts
 #define STEP_MS 15
@@ -89,6 +92,16 @@ static bool tapped(bool button) {
     return result;
 }
 
+// 'W': Claude is working, steady. 'N': Claude needs an answer, fast blinking. 'O': off.
+static char claude = 'O';
+static uint32_t claude_at;
+
+static bool claude_light(void) {
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    if (now - claude_at > NEWS_MS) claude = 'O';
+    return claude == 'W' || (claude == 'N' && now / BLINK_MS % 2);
+}
+
 static void say_levels(void) {
     char s[64];
     int n = 0;
@@ -119,6 +132,10 @@ int main(void) {
             int c = tud_cdc_read_char();
             if (c == 'R') reset_usb_boot(0, 0);
             if (c == 'T') say_levels();
+            if (c == 'W' || c == 'N' || c == 'O') {
+                claude = c;
+                claude_at = to_ms_since_boot(get_absolute_time());
+            }
         }
         if (time_reached(next_touch)) {
             next_touch = make_timeout_time_ms(1);
@@ -128,7 +145,7 @@ int main(void) {
                 light_off = make_timeout_time_ms(150);
             }
         }
-        gpio_put(LED, down || !time_reached(light_off));
+        gpio_put(LED, claude_light() ^ (down || !time_reached(light_off)));      // a press flips it for a moment
 
         if (time_reached(next_poll)) {
             next_poll = make_timeout_time_ms(POLL_MS);
